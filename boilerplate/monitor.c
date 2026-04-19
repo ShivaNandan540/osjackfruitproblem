@@ -22,6 +22,7 @@
 #include <linux/pid.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -40,6 +41,14 @@
  *   - include `struct list_head` linkage
  * ============================================================== */
 
+struct monitored_entry {
+    pid_t pid;
+    char container_id[MONITOR_NAME_LEN];
+    unsigned long soft_limit_bytes;
+    unsigned long hard_limit_bytes;
+    bool soft_limit_warned;
+    struct list_head list;
+};
 
 /* ==============================================================
  * TODO 2: Declare the global monitored list and a lock.
@@ -51,6 +60,9 @@
  * You may choose either a mutex or a spinlock, but your README must
  * justify the choice in terms of the code paths you implemented.
  * ============================================================== */
+
+static LIST_HEAD(monitored_list);
+static DEFINE_SPINLOCK(monitor_lock);
 
 
 /* --- Provided: internal device / timer state --- */
@@ -144,6 +156,32 @@ static void timer_callback(struct timer_list *t)
      *   - avoid use-after-free while deleting during iteration
      * ============================================================== */
 
+    struct monitored_entry *entry, *tmp;
+    unsigned long flags;
+
+    spin_lock_irqsave(&monitor_lock, flags);
+    list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+        long rss_bytes = get_rss_bytes(entry->pid);
+        if (rss_bytes == -1) {
+            // Process exited, remove entry
+            list_del(&entry->list);
+            kfree(entry);
+            continue;
+        }
+
+        if (rss_bytes > entry->hard_limit_bytes) {
+            // Hard limit exceeded, kill and remove
+            kill_process(entry->container_id, entry->pid, entry->hard_limit_bytes, rss_bytes);
+            list_del(&entry->list);
+            kfree(entry);
+        } else if (rss_bytes > entry->soft_limit_bytes && !entry->soft_limit_warned) {
+            // Soft limit exceeded, warn once
+            log_soft_limit_event(entry->container_id, entry->pid, entry->soft_limit_bytes, rss_bytes);
+            entry->soft_limit_warned = true;
+        }
+    }
+    spin_unlock_irqrestore(&monitor_lock, flags);
+
     mod_timer(&monitor_timer, jiffies + CHECK_INTERVAL_SEC * HZ);
 }
 
@@ -180,6 +218,27 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
          *   - insert into the shared list under the chosen lock
          * ============================================================== */
 
+        if (req.pid <= 0 || req.soft_limit_bytes >= req.hard_limit_bytes) {
+            return -EINVAL;
+        }
+
+        struct monitored_entry *entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+        if (!entry) {
+            return -ENOMEM;
+        }
+
+        entry->pid = req.pid;
+        strncpy(entry->container_id, req.container_id, MONITOR_NAME_LEN - 1);
+        entry->container_id[MONITOR_NAME_LEN - 1] = '\0';
+        entry->soft_limit_bytes = req.soft_limit_bytes;
+        entry->hard_limit_bytes = req.hard_limit_bytes;
+        entry->soft_limit_warned = false;
+
+        unsigned long flags;
+        spin_lock_irqsave(&monitor_lock, flags);
+        list_add(&entry->list, &monitored_list);
+        spin_unlock_irqrestore(&monitor_lock, flags);
+
         return 0;
     }
 
@@ -196,7 +255,22 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
      *   - return status indicating whether a matching entry was removed
      * ============================================================== */
 
-    return -ENOENT;
+    unsigned long flags;
+    struct monitored_entry *entry, *tmp;
+    bool found = false;
+
+    spin_lock_irqsave(&monitor_lock, flags);
+    list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+        if (entry->pid == req.pid && strcmp(entry->container_id, req.container_id) == 0) {
+            list_del(&entry->list);
+            kfree(entry);
+            found = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&monitor_lock, flags);
+
+    return found ? 0 : -ENOENT;
 }
 
 /* --- Provided: file operations --- */
@@ -254,6 +328,12 @@ static void __exit monitor_exit(void)
      *   - remove and free every list node safely
      *   - leave no leaked state on module unload
      * ============================================================== */
+
+    struct monitored_entry *entry, *tmp;
+    list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+        list_del(&entry->list);
+        kfree(entry);
+    }
 
     cdev_del(&c_dev);
     device_destroy(cl, dev_num);
